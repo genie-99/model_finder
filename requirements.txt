@@ -1,0 +1,10 @@
+langgraph==1.2.10
+langchain-openai==1.4.3
+pydantic==2.13.5
+python-dotenv==1.2.3
+requests==2.34.2
+fastapi==0.141.1
+uvicorn[standard]==0.52.4
+
+langchain-teddynote
+
