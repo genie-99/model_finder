@@ -8,7 +8,8 @@
 - `tools/hardware.py`: 실행 호스트의 메모리 조회와 모델 가중치 메모리 추정
 - `tools/interaction.py`: LangGraph의 실행 중단 기능을 활용한 추가 질문
 - `tools/models.py`: Hugging Face 모델 후보 검색과 메타데이터 조회
-- `tools/papers.py`, `tools/evidence.py`: 논문 검색·근거 수집을 위한 준비 파일
+- `tools/papers.py`: 논문 검색 도구
+- `tools/evidence.py`: 자료 수집과 근거 검색 도구
 - `requirements.txt`: Python 의존성 목록
 
 Windows PowerShell에서 개발 환경을 준비하는 방법입니다.
