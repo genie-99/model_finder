@@ -1,4 +1,6 @@
+import json
 import re
+import time
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -82,14 +84,18 @@ def _get_json(
             timeout=settings.http_timeout,
             follow_redirects=True,
         ) as client:
-            response = client.get(
-                _endpoint() + path,
-                params=params,
-                headers=headers,
-            )
-
-            response.raise_for_status()
-            return response.json()
+            deadline = time.monotonic() + settings.http_timeout
+            with client.stream("GET", _endpoint() + path, params=params, headers=headers) as response:
+                response.raise_for_status()
+                data = bytearray()
+                limit = min(settings.max_source_bytes, 2 * 1024 * 1024)
+                for part in response.iter_bytes(chunk_size=65536):
+                    if time.monotonic() > deadline:
+                        raise ToolException("Hugging Face 메타데이터 조회가 HTTP_TIMEOUT을 초과했습니다.")
+                    if len(data) + len(part) > limit:
+                        raise ToolException("Hugging Face 메타데이터가 허용한 크기를 초과했습니다.")
+                    data.extend(part)
+                return json.loads(data)
 
     except httpx.HTTPStatusError as exc:
         raise ToolException(
@@ -140,6 +146,7 @@ def search_models(
     query: str = "",
     task_type: str | None = None,
     limit: int = 5,
+    language: str | None = None,
 ) -> list[dict]:
     """Hugging Face에서 모델 후보를 검색한다.
 
@@ -147,6 +154,7 @@ def search_models(
         query: 모델 ID에 포함될 검색어.
         task_type: Hugging Face pipeline_tag.
         limit: 반환할 후보 수. 1~20.
+        language: 선택할 Hugging Face 언어 태그(예: ko).
 
     Returns:
         ModelCandidate에 대응하는 dict 목록.
@@ -155,7 +163,9 @@ def search_models(
 
     params = {
         "limit": limit,
-        "full": "true",
+        "expand": ["sha", "pipeline_tag"],
+        "sort": "downloads",
+        "direction": -1,
     }
 
     if query.strip():
@@ -163,6 +173,9 @@ def search_models(
 
     if task_type and task_type.strip():
         params["pipeline_tag"] = task_type.strip()
+
+    if language and language.strip():
+        params["filter"] = language.strip().lower()
 
     data = _get_json(
         "/api/models",
@@ -230,7 +243,7 @@ def get_model_details(
             safe="",
         )
 
-    data = _get_json(path)
+    data = _get_json(path, {"expand": ["sha", "pipeline_tag", "cardData", "safetensors", "gated", "tags"]})
 
     if not isinstance(data, dict) or "error" in data:
         raise ToolException(

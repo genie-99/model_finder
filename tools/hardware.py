@@ -62,6 +62,7 @@ def _system_memory(
 
         return Hardware(
             memory_architecture=architecture,
+            source="runtime_host",
             installed_memory=total,
             available_memory=available,
         )
@@ -111,6 +112,7 @@ def _nvidia_memory(gpu_index: int) -> Hardware:
 
         return Hardware(
             memory_architecture="dedicated",
+            source="runtime_host",
             installed_memory=total,
             available_memory=available,
         )

@@ -211,8 +211,10 @@ def search_papers(
                         time.sleep(delay)
 
                 _LAST_REQUEST = time.monotonic()
+                deadline = _LAST_REQUEST + settings.http_timeout
 
-                response = client.get(
+                with client.stream(
+                    "GET",
                     settings.arxiv_api_url,
                     params={
                         "search_query": query.strip(),
@@ -225,24 +227,17 @@ def search_papers(
                         "Accept": "application/atom+xml",
                         "User-Agent": "model-finder-tools/0.1",
                     },
-                )
-
-                response.raise_for_status()
-
-                response_limit = min(
-                    settings.max_source_bytes,
-                    2 * 1024 * 1024,
-                )
-
-                if len(response.content) > response_limit:
-                    raise ToolException(
-                        "arXiv 응답이 허용한 메타데이터 크기를 초과했습니다."
-                    )
-
-                return _parse(
-                    response.content,
-                    limit,
-                )
+                ) as response:
+                    response.raise_for_status()
+                    response_limit = min(settings.max_source_bytes, 2 * 1024 * 1024)
+                    content = bytearray()
+                    for part in response.iter_bytes(chunk_size=65536):
+                        if time.monotonic() > deadline:
+                            raise ToolException("arXiv 논문 조회가 HTTP_TIMEOUT을 초과했습니다.")
+                        if len(content) + len(part) > response_limit:
+                            raise ToolException("arXiv 응답이 허용한 메타데이터 크기를 초과했습니다.")
+                        content.extend(part)
+                    return _parse(bytes(content), limit)
 
     except httpx.HTTPStatusError as exc:
         raise ToolException(

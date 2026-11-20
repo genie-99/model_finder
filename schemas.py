@@ -1,15 +1,27 @@
-from pydantic import BaseModel, Field
-from typing import Literal
+from typing import Annotated, Literal
+
+from pydantic import AliasChoices, BaseModel, BeforeValidator, Field, JsonValue, field_validator
 
 
 class UserRequest(BaseModel):
     original_question: str
     clarification_answer: dict[str, str] = Field(default_factory=dict)
 
-class Hardware(BaseModel): 
-    memory_architecutre: Literal["deicated","unified","system"] | None = None
+class Hardware(BaseModel):
+    """한 메모리 풀에 대해 사용자가 알려 주거나 실행 호스트에서 관측한 값(GiB)."""
+
+    memory_architecture: Literal["dedicated", "unified", "system"] | None = Field(
+        default=None,
+        validation_alias=AliasChoices("memory_architecture", "memory_architecutre"),
+    )
+    source: Literal["user", "runtime_host"] | None = None
     installed_memory: float | None = Field(default=None, ge=0)
-    available_memory: float | None = Field(default=None, ge=0) #ge=0이면 숫자가 들어오면 0이상이어야함
+    available_memory: float | None = Field(default=None, ge=0)
+
+    @field_validator("memory_architecture", mode="before")
+    @classmethod
+    def read_legacy_architecture(cls, value):
+        return "dedicated" if value == "deicated" else value
 
 class Task(BaseModel):
     """사용자가 모델로 수행하려는 작업"""
@@ -60,6 +72,37 @@ class Requirement(BaseModel):
     evaluation_criteria: list[EvaluationCriterion] = Field(
         default_factory=list
     )
+    analysis_notes: list[str] = Field(default_factory=list)
+    analysis_mode: Literal["local", "llm", "fallback"] = "local"
+
+
+class StepResultRef(BaseModel, extra="forbid", strict=True):
+    """앞선 도구 호출의 결과에서 인자로 가져올 위치."""
+
+    from_step: str = Field(min_length=1)
+    # [0, "model_id"]는 첫 후보의 model_id를, 빈 경로는 결과 전체를 가리킨다.
+    path: list[str | int] = Field(default_factory=list)
+
+
+def _parse_plan_argument(value: object) -> object:
+    # from_step 키는 결과 참조를 나타내므로 일반 JSON 객체와 구분해 검증한다.
+    if isinstance(value, dict) and "from_step" in value:
+        return StepResultRef.model_validate(value)
+    return value
+
+
+PlanArgument = Annotated[StepResultRef | JsonValue, BeforeValidator(_parse_plan_argument)]
+
+
+class PlanStep(BaseModel):
+    """이번 계획에서 실행할 도구 호출 한 건."""
+
+    step_id: str = Field(min_length=1)
+    tool_name: str = Field(min_length=1)
+    agent: Literal["requirement", "research", "evaluation"] = "research"
+    # 각 인자는 고정된 JSON 값이거나 실행 시 채울 앞 단계의 결과 참조다.
+    arguments: dict[str, PlanArgument] = Field(default_factory=dict)
+
 
 # ──────────────────────────────
 # Research에서 사용하는 자료형
@@ -144,7 +187,8 @@ class Citation(BaseModel):
 
     title: str = Field(min_length=1)
     url: str = Field(min_length=1)
-    chunk_ids: list[str] = Field(min_length=1)
+    # 구조화된 허브 메타데이터를 인용할 때는 원본 URL만 사용한다.
+    chunk_ids: list[str] = Field(default_factory=list)
 
 
 class Response(BaseModel):
@@ -161,6 +205,7 @@ class Response(BaseModel):
     reasons: list[ModelReason] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
+    synthesis_mode: Literal["extractive_llm", "local", "fallback", "metadata_only"] = "local"
 
 
 # ──────────────────────────────
@@ -183,3 +228,32 @@ class Control(BaseModel):
     evidence_retries: int = Field(default=0, ge=0)
     last_error: str | None = None
     stop_reason: str | None = None
+
+
+class State(BaseModel, validate_assignment=True):
+    """사용자 요청 한 건을 처리하면서 에이전트들이 공유하는 상태."""
+
+    user_request: UserRequest
+    requirement: Requirement = Field(default_factory=Requirement)
+    # 재계획할 때 새 목록을 대입하면 단계 ID와 참조 순서를 다시 검증한다.
+    plan: list[PlanStep] = Field(default_factory=list)
+    research: Research = Field(default_factory=Research)
+    evaluations: list[Evaluation] = Field(default_factory=list)
+    response: Response | None = None
+    control: Control = Field(default_factory=Control)
+
+    @field_validator("plan")
+    @classmethod
+    def check_plan_order(cls, steps: list[PlanStep]) -> list[PlanStep]:
+        previous_ids: set[str] = set()
+        for step in steps:
+            if step.step_id in previous_ids:
+                raise ValueError(f"계획에 단계 ID '{step.step_id}'가 중복됩니다.")
+            for name, argument in step.arguments.items():
+                if isinstance(argument, StepResultRef) and argument.from_step not in previous_ids:
+                    raise ValueError(
+                        f"'{step.step_id}'의 '{name}' 인자가 참조한 "
+                        f"'{argument.from_step}' 단계가 앞에 없습니다."
+                    )
+            previous_ids.add(step.step_id)
+        return steps

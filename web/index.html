@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#183b32">
+  <title>AI 다나와 · 모델 추천</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <aside class="side">
+    <a class="brand" href="#chat" aria-label="AI 다나와 홈"><i class="mark" aria-hidden="true"></i>AI 다나와</a>
+    <nav aria-label="메인 메뉴">
+      <a href="#chat" data-page="chat"><i aria-hidden="true">⌕</i>모델 추천</a>
+      <a href="#plans" data-page="plans"><i aria-hidden="true">▦</i>테스트 일정</a>
+      <a href="#logs" data-page="logs"><i aria-hidden="true">≡</i>실행 로그</a>
+    </nav>
+    <div class="sessions"><div class="side-heading"><span>최근 대화</span><button id="new-chat" title="새 대화 시작" aria-label="새 대화 시작">＋</button></div><div id="sessions"></div></div>
+    <a class="api-docs" href="/docs" target="_blank" rel="noopener">API 문서 ↗</a>
+  </aside>
+  <main>
+    <header class="top"><div class="breadcrumbs">워크스페이스 <span>/</span> <strong id="crumb">모델 추천</strong></div><select id="compact-sessions" aria-label="최근 대화 선택" hidden></select><button class="quiet" id="new-top">＋ 새 대화</button></header>
+    <div class="workspace" id="chat-page">
+      <section class="conversation" aria-label="대화">
+        <div id="messages" aria-live="polite"></div>
+        <section class="welcome" id="welcome">
+          <div class="hero-mark" aria-hidden="true"><i class="mark"></i></div>
+          <h1>어떤 모델을 찾고 계세요?</h1>
+          <p>하고 싶은 작업과 사용할 장비를 알려주세요.<br>모델 카드와 논문을 바탕으로 조건에 맞는 후보를 찾아요.</p>
+          <div class="examples">
+            <button type="button" data-example="8GB GPU에서 한국어 회의 녹취를 전사할 모델을 추천해줘"><span class="example-icon" aria-hidden="true">≋</span><span><b>한국어 회의 녹취</b><small>8GB GPU에서 음성을 텍스트로</small></span><i>↗</i></button>
+            <button type="button" data-example="긴 영어 문서를 요약할 모델을 추천해줘"><span class="example-icon" aria-hidden="true">▤</span><span><b>긴 문서 요약</b><small>영어 문서의 핵심 내용 정리</small></span><i>↗</i></button>
+          </div>
+        </section>
+        <div class="compose-wrap">
+          <div id="progress" role="status" hidden></div>
+          <form id="chat-form" class="composer">
+            <textarea id="message" rows="2" maxlength="8000" aria-label="모델 추천 요청" placeholder="예: 8GB GPU에서 한국어 음성을 전사할 모델을 찾아줘" required></textarea>
+            <div class="compose-foot"><span>Enter 전송 · Shift + Enter 줄바꿈</span><button id="send" type="submit" aria-label="요청 보내기">↑</button></div>
+          </form>
+        </div>
+      </section>
+      <aside class="trace"><div class="section-head"><h2>실행 흐름</h2><a href="#logs" class="small-link">전체 보기 ↗</a></div>
+        <div id="live-trace"></div></aside>
+    </div>
+    <section id="plans-page" class="page" hidden>
+      <div class="page-head"><div><h1>테스트 일정</h1><p>대화에서 선택한 모델과 테스트 장비, 시간을 한곳에서 관리하세요.</p></div><button id="add-plan" class="primary">＋ 일정 추가</button></div>
+      <div id="plan-feedback" role="status"></div><div id="plans"></div>
+    </section>
+    <section id="logs-page" class="page" hidden>
+      <div class="page-head"><div><h1>실행 로그</h1><p>단계별 반환값과 도구 호출 기록을 실행 순서대로 확인하세요.</p></div></div>
+      <div class="log-controls"><label>대화 <select id="log-session"></select></label><label><input type="checkbox" id="json-lines"> JSONL 보기</label><button id="refresh-logs" class="quiet">새로고침</button><button id="delete-logs" class="quiet danger">로그 삭제</button></div>
+      <div id="logs"></div>
+    </section>
+    <div id="notice" role="alert" hidden></div>
+  </main>
+  <dialog id="plan-dialog" aria-labelledby="plan-title">
+    <form id="plan-form"><div class="section-head"><h2 id="plan-title">테스트 일정 추가</h2><button class="icon-btn" id="close-plan" type="button" aria-label="닫기">×</button></div>
+      <label>모델 ID<input name="model_id" required placeholder="예: openai/whisper-small"></label>
+      <label>테스트 장비<input name="device" required placeholder="예: 내 노트북 · RTX 4060"></label>
+      <label>시작 일시 <small>한국 시간</small><input name="starts_at" type="datetime-local" required></label>
+      <label>종료 일시 <small>한국 시간</small><input name="ends_at" type="datetime-local" required></label>
+      <div id="form-error" role="alert"></div><button class="primary save" type="submit">일정 저장</button>
+    </form>
+  </dialog>
+</body>
+</html>

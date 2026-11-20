@@ -25,3 +25,7 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Machine-local sessions, test schedules, source snapshots and vector index
+.data/
+data/chroma/

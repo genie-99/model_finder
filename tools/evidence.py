@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from hashlib import sha256
@@ -7,14 +8,17 @@ from html.parser import HTMLParser
 from io import BytesIO
 import ipaddress
 import json
+from pathlib import Path
 import queue
 import re
 import socket
 import threading
 import time
+from tempfile import NamedTemporaryFile
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
+from filelock import FileLock
 from langchain_core.tools import ToolException, tool
 
 from ..config import (
@@ -504,6 +508,7 @@ def _embedding_identity(
 
 def _collection_name(
     settings: Settings,
+    identity: dict | None = None,
 ) -> str:
     """서로 다른 임베딩 설정이 같은 컬렉션에 섞이지 않게 한다."""
     base = re.sub(
@@ -513,7 +518,7 @@ def _collection_name(
     )[:460]
 
     fingerprint = _digest(
-        _embedding_identity(settings)
+        identity or _embedding_identity(settings)
     )[:16]
 
     return (
@@ -544,27 +549,29 @@ def _embedding_function(
 
         except ImportError as exc:
             raise ToolException(
-                '로컬 임베딩 의존성이 필요합니다: '
-                'pip install ".[local-embeddings]"'
+                "로컬 임베딩 의존성은 pip install -r requirements.txt로 설치하세요."
             ) from exc
 
         except ValueError as exc:
             if "sentence_transformers" in str(exc):
                 raise ToolException(
-                    '로컬 임베딩 의존성이 필요합니다: '
-                    'pip install ".[local-embeddings]"'
+                    "로컬 임베딩 의존성은 pip install -r requirements.txt로 설치하세요."
                 ) from exc
             raise
 
-    if (
-        not settings.embedding_base_url
-        or not settings.embedding_model
-        or not settings.embedding_api_key
-    ):
+        except OSError as exc:
+            raise ToolException(
+                "로컬 임베딩 모델을 열지 못했습니다. EMBEDDING_MODEL과 모델 캐시 또는 다운로드 연결을 확인하세요."
+            ) from exc
+
+    missing = [name for name, value in (
+        ("EMBEDDING_BASE_URL", settings.embedding_base_url),
+        ("EMBEDDING_MODEL", settings.embedding_model),
+        ("EMBEDDING_API_KEY", settings.embedding_api_key),
+    ) if not value]
+    if missing:
         raise ToolException(
-            "API 임베딩에는 EMBEDDING_BASE_URL, "
-            "EMBEDDING_MODEL, EMBEDDING_API_KEY를 "
-            "모두 명시해야 합니다."
+            "API 임베딩에 필요한 설정이 비어 있습니다. .env에 " + ", ".join(missing) + " 값을 입력하세요."
         )
 
     try:
@@ -595,7 +602,7 @@ def _embedding_function(
             "유효한 HTTP(S) URL이어야 합니다."
         ) from exc
 
-    from openai import OpenAI
+    from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 
     client = OpenAI(
         api_key=settings.embedding_api_key,
@@ -605,64 +612,126 @@ def _embedding_function(
     )
 
     def embed(texts):
-        response = client.embeddings.create(
-            model=settings.embedding_model,
-            input=texts,
-        )
+        try:
+            response = client.embeddings.create(model=settings.embedding_model, input=texts)
+        except APITimeoutError as exc:
+            raise ToolException("임베딩 API가 응답 제한 시간(HTTP_TIMEOUT)을 초과했습니다.") from exc
+        except APIConnectionError as exc:
+            raise ToolException("임베딩 API에 연결하지 못했습니다. EMBEDDING_BASE_URL과 네트워크를 확인하세요.") from exc
+        except APIStatusError as exc:
+            hints = {401: "EMBEDDING_API_KEY를 확인하세요.", 403: "모델 사용 권한을 확인하세요.",
+                     404: "EMBEDDING_BASE_URL과 EMBEDDING_MODEL을 확인하세요.", 429: "호출 한도 및 할당량을 확인하세요."}
+            raise ToolException(f"임베딩 API 요청 실패 (HTTP {exc.status_code}). {hints.get(exc.status_code, '')}".strip()) from exc
 
-        return [
-            row.embedding
-            for row in sorted(
-                response.data,
-                key=lambda row: row.index,
-            )
-        ]
+        rows = sorted(response.data, key=lambda row: row.index)
+        if [row.index for row in rows] != list(range(len(texts))):
+            raise ToolException("임베딩 응답에 일부 입력이 없거나 순서 정보가 올바르지 않습니다.")
+        return [row.embedding for row in rows]
 
     return embed
 
 
-def _collection(
-    settings: Settings,
-):
-    """현재 임베딩 설정에 대응하는 Chroma 컬렉션을 가져온다."""
+@contextmanager
+def _collection(settings: Settings, *, create: bool = True):
+    """Open the configured persistent index and release its underlying database handle."""
+    if not create and not (settings.chroma_path / "chroma.sqlite3").is_file():
+        yield None
+        return
+
     import chromadb
     from chromadb.config import Settings as ChromaSettings
+    from chromadb.errors import NotFoundError
 
-    client = chromadb.PersistentClient(
+    identity = _embedding_identity(settings)
+    fingerprint = _digest(identity)
+    names = {_collection_name(settings): fingerprint}
+    # Earlier versions fingerprinted the entire /embeddings route from .env.
+    if settings.embedding_mode == "api":
+        previous = {**identity, "endpoint": identity["endpoint"] + "/embeddings"}
+        names[_collection_name(settings, previous)] = _digest(previous)
+
+    with chromadb.PersistentClient(
         path=str(settings.chroma_path),
-        settings=ChromaSettings(
-            anonymized_telemetry=False
-        ),
-    )
+        settings=ChromaSettings(anonymized_telemetry=False),
+    ) as client:
+        for name, expected in names.items():
+            try:
+                collection = client.get_collection(name, embedding_function=None)
+            except NotFoundError:
+                continue
+            if (collection.metadata or {}).get("embedding_fingerprint") != expected:
+                raise ToolException("컬렉션의 임베딩 설정이 일치하지 않습니다.")
+            yield collection
+            return
 
-    fingerprint = _digest(
-        _embedding_identity(settings)
-    )
+        # Some existing project databases use CHROMA_COLLECTION verbatim.
+        base = settings.chroma_collection
+        if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{1,510}[a-zA-Z0-9]", base):
+            try:
+                collection = client.get_collection(base, embedding_function=None)
+            except NotFoundError:
+                collection = None
+            if collection is not None:
+                marker = (collection.metadata or {}).get("embedding_fingerprint")
+                if marker is None or marker in names.values():
+                    yield collection
+                    if marker is None and create:
+                        collection.modify(metadata={**(collection.metadata or {}), "embedding_fingerprint": fingerprint})
+                    return
 
-    collection = client.get_or_create_collection(
-        name=_collection_name(settings),
-        embedding_function=None,
-        configuration={
-            "hnsw": {
-                "space": "cosine",
-            },
-        },
-        metadata={
-            "embedding_fingerprint": fingerprint,
-        },
-    )
-
-    stored_fingerprint = (
-        collection.metadata
-        or {}
-    ).get("embedding_fingerprint")
-
-    if stored_fingerprint != fingerprint:
-        raise ToolException(
-            "컬렉션의 임베딩 설정이 일치하지 않습니다."
+        if not create:
+            yield None
+            return
+        collection = client.get_or_create_collection(
+            name=_collection_name(settings), embedding_function=None,
+            configuration={"hnsw": {"space": "cosine"}},
+            metadata={"embedding_fingerprint": fingerprint},
         )
+        if (collection.metadata or {}).get("embedding_fingerprint") != fingerprint:
+            raise ToolException("컬렉션의 임베딩 설정이 일치하지 않습니다.")
+        yield collection
 
-    return collection
+
+def _snapshot(path: Path, data: bytes) -> None:
+    """Publish an immutable source snapshot so readers only see complete files."""
+    if path.is_file():
+        return
+    temporary = NamedTemporaryFile(dir=path.parent, delete=False)
+    temp_path = Path(temporary.name)
+    try:
+        with temporary:
+            temporary.write(data)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def _index_chunks(collection, settings, source, ids, documents, metadata):
+    """Reuse stored vectors and atomically switch the source's active chunk set."""
+    existing = set(collection.get(ids=ids, include=[])["ids"])
+    missing = [index for index, chunk_id in enumerate(ids) if chunk_id not in existing]
+    if missing:
+        embed = _embedding_function(settings)
+        for start in range(0, len(missing), 64):
+            batch = missing[start:start + 64]
+            texts = [documents[index] for index in batch]
+            collection.upsert(
+                ids=[ids[index] for index in batch],
+                embeddings=embed(texts),
+                documents=texts,
+                metadatas=[{**metadata[index], "active": False} for index in batch],
+            )
+
+    where = {"$and": [
+        {"model_id": source["model_id"]}, {"source_id": source["source_id"]}, {"active": {"$ne": False}},
+    ]}
+    previous = collection.get(where=where, include=[])["ids"]
+    superseded = sorted(set(previous).difference(ids))
+    # Staged chunks stay invisible if embedding fails. All flags change in one write.
+    collection.update(
+        ids=ids + superseded,
+        metadatas=metadata + [{"active": False} for _ in superseded],
+    )
 
 
 def _required(**values):
@@ -675,6 +744,24 @@ def _required(**values):
         raise ToolException(
             "필수 문자열 입력은 비어 있을 수 없습니다."
         )
+
+
+def _chunk_record(chunk_id: str, text: str, metadata: dict) -> dict:
+    """Use the original public URL when a pre-existing index calls it 'source' or 'url'."""
+    for field in ("source_url", "source", "url", "final_url"):
+        url = metadata.get(field)
+        if not isinstance(url, str):
+            continue
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+        if (parsed.scheme in {"https", "http"} and parsed.hostname and parsed.username is None
+                and parsed.password is None and not any(char.isspace() for char in url)):
+            break
+    else:
+        url = None
+    return {**metadata, "source_url": url, "chunk_id": chunk_id, "text": text}
 
 
 @tool
@@ -704,10 +791,16 @@ def ingest_source(
 
         settings = get_settings()
 
-        data, content_type, final_url = _download(
-            source_url,
-            settings,
-        )
+        try:
+            data, content_type, final_url = _download(source_url, settings)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            hint = "공개적으로 읽을 수 있는 원문 주소를 확인하세요."
+            raise ToolException(f"자료 다운로드 실패 (HTTP {status}). {hint}") from exc
+        except httpx.TimeoutException as exc:
+            raise ToolException("자료 다운로드가 HTTP_TIMEOUT 제한 시간을 초과했습니다.") from exc
+        except httpx.RequestError as exc:
+            raise ToolException(f"원문 서버에 연결하지 못했습니다 ({type(exc).__name__}).") from exc
 
         stride = (
             settings.chunk_size
@@ -752,14 +845,16 @@ def ingest_source(
             f"{source_id}_{content_hash}.txt"
         )
 
-        snapshot.write_text(
-            text,
-            encoding="utf-8",
-        )
+        _snapshot(snapshot, text.encode())
+        _snapshot(snapshot.with_suffix(".source"), data)
 
-        snapshot.with_suffix(
-            ".source"
-        ).write_bytes(data)
+        pinned_urls = set()
+        if (model_revision and re.fullmatch(r"[a-fA-F0-9]{40,64}", model_revision)
+                and re.fullmatch(r"(?:[\w-][\w.-]*/)?[\w-][\w.-]*", model_id) and ".." not in model_id):
+            pinned_urls = {
+                f"{settings.hf_endpoint}/{model_id}/resolve/{model_revision}/README.md",
+                f"{settings.hf_endpoint}/api/models/{model_id}/revision/{model_revision}",
+            }
 
         source = {
             "source_id": source_id,
@@ -777,7 +872,7 @@ def ingest_source(
             "snapshot_path": str(snapshot),
             "source_bytes": len(data),
             "source_characters": len(text),
-            "model_link_verified": False,
+            "model_link_verified": source_url in pinned_urls,
         }
 
         ids = []
@@ -827,68 +922,17 @@ def ingest_source(
             if end == len(text):
                 break
 
-        collection = _collection(settings)
-
-        old_ids = collection.get(
-            where={
-                "$and": [
-                    {"model_id": model_id},
-                    {"source_id": source_id},
-                ],
-            },
-            include=[],
-        )["ids"]
-
-        embed = _embedding_function(settings)
-        embeddings = []
-
-        # 임베딩 생성에 실패하면 기존 검색 자료는 그대로 유지한다.
-        for start in range(
-            0,
-            len(documents),
-            64,
-        ):
-            embeddings.extend(
-                embed(
-                    documents[start:start + 64]
-                )
-            )
-
-        collection.upsert(
-            ids=ids,
-            documents=documents,
-            metadatas=metadata,
-            embeddings=embeddings,
-        )
-
-        # 이전 청크는 삭제하지 않고 검색 대상에서만 제외한다.
-        superseded = sorted(
-            set(old_ids) - set(ids)
-        )
-
-        for start in range(
-            0,
-            len(superseded),
-            1000,
-        ):
-            batch = superseded[
-                start:start + 1000
-            ]
-
-            collection.update(
-                ids=batch,
-                metadatas=[
-                    {"active": False}
-                    for _ in batch
-                ],
-            )
+        with FileLock(snapshot_dir / (source_id + ".lock"), timeout=settings.http_timeout):
+            with _collection(settings) as collection:
+                _index_chunks(collection, settings, source, ids, documents, metadata)
+                collection_name = collection.name
 
         return {
             "source_id": source_id,
             "chunk_ids": ids,
             "count": len(ids),
             "source": source,
-            "collection": collection.name,
+            "collection": collection_name,
         }
 
     except ToolException:
@@ -932,80 +976,31 @@ def retrieve_evidence(
             )
 
         settings = get_settings()
-        collection = _collection(settings)
-
-        where = {
-            "model_id": model_id,
-        }
-
-        candidates = collection.get(
-            where=where,
-            include=["metadatas"],
-        )
-
-        # 기존 자료에 active 필드가 없으면 활성 자료로 취급한다.
-        active_ids = [
-            chunk_id
-            for chunk_id, metadata in zip(
-                candidates["ids"],
-                candidates["metadatas"],
-                strict=True,
-            )
-            if (
-                metadata or {}
-            ).get("active", True) is not False
-        ]
-
+        where = {"$and": [{"model_id": model_id}, {"active": {"$ne": False}}]}
         distance_note = (
             "거리는 벡터 간 거리이며 확신 점수가 아닙니다."
         )
-
-        if not active_ids:
-            return {
-                "evidence": None,
-                "matches": [],
-                "distance_note": distance_note,
-            }
-
-        embed = _embedding_function(settings)
-
-        result = collection.query(
-            query_embeddings=embed([query]),
-            ids=active_ids,
-            where=where,
-            n_results=min(
-                limit,
-                len(active_ids),
-            ),
-            include=[
-                "metadatas",
-                "documents",
-                "distances",
-            ],
-        )
+        with _collection(settings, create=False) as collection:
+            if collection is None or not collection.get(where=where, limit=1, include=[])["ids"]:
+                return {"status": "NO_INDEX", "evidence": None, "matches": [], "distance_note": distance_note}
+            embed = _embedding_function(settings)
+            result = collection.query(
+                query_embeddings=embed([query]),
+                where=where, n_results=limit, include=["metadatas", "documents", "distances"],
+            )
 
         ids = result["ids"][0]
 
-        matches = [
-            {
-                "chunk_id": chunk_id,
-                "text": document,
-                "distance": distance,
-                **metadata,
-            }
-            for (
-                chunk_id,
-                document,
-                distance,
-                metadata,
-            ) in zip(
-                ids,
-                result["documents"][0],
-                result["distances"][0],
-                result["metadatas"][0],
-                strict=True,
-            )
-        ]
+        matches = []
+        for chunk_id, document, distance, metadata in zip(
+            ids, result["documents"][0], result["distances"][0], result["metadatas"][0], strict=True,
+        ):
+            chunk = _chunk_record(chunk_id, document, metadata)
+            if chunk["source_url"] and document and document.strip():
+                matches.append({**chunk, "distance": distance})
+        if ids and not matches:
+            raise ToolException("검색한 청크에서 인용할 원문과 출처 URL을 확인할 수 없습니다. 원문을 다시 수집하세요.")
+        ids = [match["chunk_id"] for match in matches]
 
         reference = (
             EvidenceReference(
@@ -1018,6 +1013,7 @@ def retrieve_evidence(
         )
 
         return {
+            "status": "OK" if ids else "NO_INDEX",
             "evidence": reference,
             "matches": matches,
             "distance_note": distance_note,
@@ -1060,32 +1056,16 @@ def read_evidence_chunks(
                 "한 번에 읽을 수 있는 청크는 1000개입니다."
             )
 
-        collection = _collection(
-            get_settings()
-        )
-
-        # 조회 단계에서는 중복을 제거한다.
-        unique_ids = list(
-            dict.fromkeys(chunk_ids)
-        )
-
-        result = collection.get(
-            ids=unique_ids,
-            where={
-                "model_id": model_id,
-            },
-            include=[
-                "documents",
-                "metadatas",
-            ],
-        )
+        with _collection(get_settings(), create=False) as collection:
+            if collection is None:
+                raise ToolException("해당 설정으로 색인한 근거가 없습니다 (NO_INDEX).")
+            result = collection.get(
+                ids=list(dict.fromkeys(chunk_ids)), where={"model_id": model_id},
+                include=["documents", "metadatas"],
+            )
 
         by_id = {
-            chunk_id: {
-                "chunk_id": chunk_id,
-                "text": text,
-                **metadata,
-            }
+            chunk_id: _chunk_record(chunk_id, text, metadata)
             for chunk_id, text, metadata in zip(
                 result["ids"],
                 result["documents"],
@@ -1103,6 +1083,9 @@ def read_evidence_chunks(
                 "존재하지 않거나 다른 모델의 청크 ID: "
                 + ", ".join(missing)
             )
+
+        if any(not item["source_url"] or not (item["text"] or "").strip() for item in by_id.values()):
+            raise ToolException("요청한 청크에 인용할 원문이나 출처 URL이 없습니다. 원문을 다시 수집하세요.")
 
         # 반환 단계에서는 원래 요청의 순서와 중복을 복원한다.
         return [
